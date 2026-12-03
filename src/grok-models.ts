@@ -1,7 +1,7 @@
-import fs from 'node:fs/promises';
-import path from 'node:path';
+import { parse as parseToml } from 'smol-toml';
 import { z } from 'zod';
-import { readRegularFile, writeRegularFile } from '@teamai/shared/regular-file';
+import { JsonObjectSchema, type JsonObject } from '@teamai/shared/json';
+import { spliceTomlTable, tomlTableIn, withoutTomlBom } from './utils/toml.js';
 
 /** One model table teamai writes under `[model."<id>"]` in Grok's config.toml. */
 export const GrokModelSchema = z.object({
@@ -26,7 +26,16 @@ export interface GrokDeliveredModel {
   context_window?: number;
 }
 
-const HEADER = /^\[model\.(?:"((?:\\.|[^"\\])*)"|([A-Za-z0-9_-]+))\]\s*$/;
+/** What delivery reads of Grok's config.toml: each `[model.<id>]` table (null when it is not plain JSON data), and `[models] default`. */
+export interface GrokConfig {
+  models: Map<string, JsonObject | null>;
+  defaultModel?: string;
+}
+
+const GrokDocumentSchema = z.looseObject({
+  model: z.record(z.string(), JsonObjectSchema.nullable().catch(null)).optional().catch(undefined),
+  models: z.looseObject({ default: z.string().optional().catch(undefined) }).optional().catch(undefined),
+});
 
 function quote(value: string): string {
   return JSON.stringify(value);
@@ -59,6 +68,19 @@ export function grokModelOf(model: GrokDeliveredModel): GrokModel {
   return value;
 }
 
+/** Whether `id` can be written as a quoted table key that the header matcher finds again. */
+export function isGrokModelKey(id: string): boolean {
+  if (id === '') return false;
+
+  for (let i = 0; i < id.length; i++) {
+    const code = id.charCodeAt(i);
+
+    if (code <= 0x1f || code === 0x7f || code === 0x22 || code === 0x5c) return false;
+  }
+
+  return true;
+}
+
 function renderModel(id: string, model: GrokModel): string {
   const lines = [
     `[model.${quote(id)}]`,
@@ -76,134 +98,42 @@ function renderModel(id: string, model: GrokModel): string {
   return lines.join('\n');
 }
 
-function unescapeKey(value: string): string {
-  return value.replace(/\\(["\\])/g, '$1');
+/** Parse Grok's config.toml; throws when it is not TOML. */
+export function readGrokConfig(raw: string | null): GrokConfig {
+  const document = GrokDocumentSchema.parse(raw === null || raw.trim() === '' ? {} : parseToml(withoutTomlBom(raw)));
+  const config: GrokConfig = { models: new Map(Object.entries(document.model ?? {})) };
+
+  if (document.models?.default !== undefined) config.defaultModel = document.models.default;
+
+  return config;
 }
 
-/** Drop one `[model."<id>"]` table, including the lines that belong to it. */
-export function removeGrokModel(source: string, id: string): string {
-  const lines = source.split(/\r?\n/);
-  const kept: string[] = [];
-  let skipping = false;
-
-  for (const line of lines) {
-    const header = HEADER.exec(line.trim());
-
-    if (header) {
-      const found = header[1] !== undefined ? unescapeKey(header[1]) : header[2];
-      skipping = found === id;
-
-      if (skipping) continue;
-    } else if (skipping && /^\s*\[/.test(line)) {
-      skipping = false;
-    }
-
-    if (!skipping) kept.push(line);
-  }
-
-  return kept.join('\n').replace(/\n{3,}/g, '\n\n');
+/** Write, replace or (with null) remove the `[model."<id>"]` table, leaving the rest of the text as it is. */
+export function spliceGrokModel(source: string, id: string, model: GrokModel | null): string {
+  return spliceTomlTable(source, ['model', id], model === null ? null : renderModel(id, model));
 }
 
-function ensureDefault(source: string, id: string): string {
-  if (/^\s*\[models\]\s*$/m.test(source)) {
-    if (/^\s*default\s*=/m.test(source)) return source;
+/** Set (or, with null, remove) `default` in `[models]`, adding the table when missing and dropping it once it holds nothing. */
+export function setGrokDefault(source: string, id: string | null): string {
+  const block = tomlTableIn(source, ['models']);
 
-    return source.replace(/^(\s*\[models\]\s*)$/m, `$1\ndefault = ${quote(id)}`);
+  if (block === null) return id === null ? source : spliceTomlTable(source, ['models'], `[models]\ndefault = ${quote(id)}\n`);
+  const lines = block.trimEnd().split('\n');
+  // Only the table's own keys, not those of a `[models.<sub>]` table inside the block.
+  const own = lines.findIndex((line, index) => index > 0 && line.trim().startsWith('['));
+  const end = own === -1 ? lines.length : own;
+  const at = lines.findIndex((line, index) => index > 0 && index < end && /^\s*(?:default|"default"|'default')\s*=/.test(line));
+  const next = [...lines];
+
+  if (id === null) {
+    if (at !== -1) next.splice(at, 1);
+  } else if (at !== -1) {
+    next[at] = `default = ${quote(id)}`;
+  } else {
+    next.splice(1, 0, `default = ${quote(id)}`);
   }
 
-  const block = `[models]\ndefault = ${quote(id)}\n`;
+  if (next.slice(1).every((line) => line.trim() === '')) return spliceTomlTable(source, ['models'], null);
 
-  return source.trim() === '' ? block : `${source.replace(/\s*$/, '\n\n')}${block}`;
-}
-
-/** Write `models` into `file`, removing ids in `previous` that this snapshot no longer delivers. */
-export async function writeGrokModels(
-  file: string,
-  models: readonly GrokDeliveredModel[],
-  previous: readonly string[],
-  fullSnapshot: boolean,
-): Promise<void> {
-  for (const model of models) {
-    if (model.model_id.includes('"') || model.model_id.includes('\n')) {
-      throw new Error(`apply_model_config: grok model id ${JSON.stringify(model.model_id)} cannot be a TOML key`);
-    }
-  }
-
-  let source = '';
-
-  try {
-    source = await readRegularFile(file, 'utf8');
-  } catch {
-    source = '';
-  }
-
-  const remove = new Set(fullSnapshot ? previous : previous.filter((id) => models.some((model) => model.model_id === id)));
-
-  if (fullSnapshot) for (const id of previous) remove.add(id);
-
-  for (const model of models) remove.add(model.model_id);
-
-  for (const id of remove) source = removeGrokModel(source, id);
-
-  const blocks = models.map((model) => renderModel(model.model_id, grokModelOf(model)));
-  const body = [source.trimEnd(), ...blocks].filter((part) => part !== '').join('\n\n');
-  const next = models.length > 0 ? ensureDefault(`${body}\n`, models[0].model_id) : `${body}\n`;
-
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  await writeRegularFile(file, next.endsWith('\n') ? next : `${next}\n`);
-}
-
-/** The model tables currently in `raw`, keyed by the id in the header. */
-export function grokModelsIn(raw: string): Map<string, GrokModel> {
-  const found = new Map<string, GrokModel>();
-  const lines = raw.split(/\r?\n/);
-  let id: string | undefined;
-  let fields: Record<string, string | number> = {};
-
-  const flush = (): void => {
-    if (id === undefined) return;
-    const parsed = GrokModelSchema.safeParse(fields);
-
-    if (parsed.success) found.set(id, parsed.data);
-    id = undefined;
-    fields = {};
-  };
-
-  for (const line of lines) {
-    const header = HEADER.exec(line.trim());
-
-    if (header) {
-      flush();
-      id = header[1] !== undefined ? unescapeKey(header[1]) : header[2];
-      continue;
-    }
-
-    if (id === undefined) continue;
-
-    if (/^\s*\[/.test(line)) {
-      flush();
-      continue;
-    }
-
-    const field = /^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$/.exec(line);
-
-    if (!field) continue;
-    const value = field[2];
-
-    if (value.startsWith('"')) {
-      try {
-        const parsed = z.string().safeParse(JSON.parse(value));
-
-        if (parsed.success) fields[field[1]] = parsed.data;
-      } catch {
-        // A value this parser does not own stays out of the hash.
-      }
-    } else if (/^-?\d+$/.test(value)) {
-      fields[field[1]] = Number(value);
-    }
-  }
-
-  flush();
-
-  return found;
+  return spliceTomlTable(source, ['models'], `${next.join('\n')}\n`);
 }

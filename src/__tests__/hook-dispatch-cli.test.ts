@@ -242,18 +242,23 @@ describe('hookDispatchCli', () => {
     const projectGrokHooks = path.join(project, '.grok', 'hooks', 'teamai.json');
     fs.mkdirSync(path.dirname(grokHooks), { recursive: true });
     fs.mkdirSync(path.dirname(projectGrokHooks), { recursive: true });
-    fs.writeFileSync(grokHooks, '{"hooks":{"Stop":[{"hooks":[{"command":"teamai hook-dispatch stop --tool grok"}]}]}}');
-    fs.writeFileSync(projectGrokHooks, '{"hooks":{"Stop":[{"hooks":[{"command":"teamai hook-dispatch stop --tool grok"}]}]}}');
-    // Grok runs Claude and Cursor hooks too. They step aside only once Grok's own file is on disk.
-    expect(claudeHookRunsInAnotherHost('claude', { GROK_HOOK_EVENT: 'stop', HOME: bare })).toBe(false);
-    expect(claudeHookRunsInAnotherHost('claude', { GROK_HOOK_EVENT: 'stop', HOME: home })).toBe(true);
-    expect(claudeHookRunsInAnotherHost('cursor', { GROK_HOOK_EVENT: 'stop', HOME: home })).toBe(true);
-    expect(claudeHookRunsInAnotherHost('grok', { GROK_HOOK_EVENT: 'stop', HOME: home })).toBe(false);
-    expect(claudeHookRunsInAnotherHost('claude', { GROK_HOOK_EVENT: 'stop', HOME: bare, GROK_WORKSPACE_ROOT: project })).toBe(true);
-    expect(claudeHookRunsInAnotherHost('claude', { GROK_HOOK_EVENT: ' ', HOME: home })).toBe(false);
+    const grokStop = '{"hooks":{"Stop":[{"hooks":[{"command":"teamai hook-dispatch stop --tool grok"},{"command":"echo RAN"}]}]}}';
+    fs.writeFileSync(grokHooks, grokStop);
+    fs.writeFileSync(projectGrokHooks, grokStop);
+    const inGrok = (tool: string, env: NodeJS.ProcessEnv, event: string | undefined = 'stop'): boolean =>
+      claudeHookRunsInAnotherHost(tool, env, true, undefined, event);
+    // Grok runs Claude and Cursor hooks too. They step aside only for an event Grok's own file dispatches.
+    expect(inGrok('claude', { GROK_HOOK_EVENT: 'stop', HOME: bare })).toBe(false);
+    expect(inGrok('claude', { GROK_HOOK_EVENT: 'stop', HOME: home })).toBe(true);
+    expect(inGrok('cursor', { GROK_HOOK_EVENT: 'stop', HOME: home })).toBe(true);
+    expect(inGrok('grok', { GROK_HOOK_EVENT: 'stop', HOME: home })).toBe(false);
+    expect(inGrok('claude', { GROK_HOOK_EVENT: 'stop', HOME: bare, GROK_WORKSPACE_ROOT: project })).toBe(true);
+    expect(inGrok('claude', { GROK_HOOK_EVENT: ' ', HOME: home })).toBe(false);
+    expect(inGrok('claude', { GROK_HOOK_EVENT: 'pre-tool-use', HOME: home }, 'pre-tool-use')).toBe(false);
+    expect(claudeHookRunsInAnotherHost('claude', { GROK_HOOK_EVENT: 'stop', HOME: home })).toBe(false);
     fs.writeFileSync(grokHooks, '{}');
-    expect(claudeHookRunsInAnotherHost('claude', { GROK_HOOK_EVENT: 'stop', HOME: home, GROK_HOME: path.join(home, '.grok') })).toBe(false);
-    fs.writeFileSync(grokHooks, '{"hooks":{"Stop":[{"hooks":[{"command":"teamai hook-dispatch stop --tool grok"}]}]}}');
+    expect(inGrok('claude', { GROK_HOOK_EVENT: 'stop', HOME: home, GROK_HOME: path.join(home, '.grok') })).toBe(false);
+    fs.writeFileSync(grokHooks, grokStop);
 
     const runPrefix = (extra: NodeJS.ProcessEnv, event?: string, matcher?: string): string => execFileSync(
       'sh',
@@ -266,6 +271,12 @@ describe('hookDispatchCli', () => {
     expect(runPrefix({ GROK_HOOK_EVENT: 'stop' }, 'Stop')).toBe('RAN\n');
     expect(runPrefix({ GROK_HOOK_EVENT: 'stop', HOME: home }, 'Stop')).toBe('');
     expect(runPrefix({ GROK_HOOK_EVENT: 'stop', GROK_WORKSPACE_ROOT: project }, 'Stop')).toBe('');
+    // Grok's copy replaces only the same command for the same event.
+    expect(runPrefix({ GROK_HOOK_EVENT: 'pre-tool-use', HOME: home }, 'PreToolUse')).toBe('RAN\n');
+    expect(runPrefix({ GROK_HOOK_EVENT: 'stop', HOME: home })).toBe('RAN\n');
+    fs.writeFileSync(grokHooks, '{"hooks":{"Stop":[{"hooks":[{"command":"teamai hook-dispatch stop --tool grok"}]}]}}');
+    expect(runPrefix({ GROK_HOOK_EVENT: 'stop', HOME: home }, 'Stop')).toBe('RAN\n');
+    fs.writeFileSync(grokHooks, grokStop);
     // Copilot runs the team command itself only when the project's hook file delivers it.
     expect(runPrefix({ COPILOT_PROJECT_DIR: project }, 'Stop')).toBe('RAN\n');
     const builtinCopilotHooks = fs.readFileSync(copilotHooks, 'utf8');

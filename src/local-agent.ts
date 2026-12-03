@@ -41,7 +41,7 @@ import { getsRulesFromExtension, getsRulesFromSessionHook, ruleStemFromFilename 
 import { inlineRulesLocationOf, unreadableConfigOf } from './resources/rules.js';
 import { resolveTeamaiEntryScript } from './builtin-hooks.js';
 import { assertSafeResourceName } from './utils/path-safety.js';
-import { grokModelsIn, writeGrokModels, type GrokModel } from './grok-models.js';
+import { grokModelOf, isGrokModelKey, readGrokConfig, setGrokDefault, spliceGrokModel, type GrokConfig, type GrokModel } from './grok-models.js';
 import {
   supportsTransport,
   renderJsonEntry,
@@ -378,6 +378,8 @@ const ModelDeliveryFileRecordSchema = z.object({
   rowCreated: z.boolean().optional(),
   /** The DSH llm-pi-ai row already carried a config before teamai wrote it. */
   rowHadConfig: z.boolean().optional(),
+  /** Grok: the `[models] default` teamai set; any other value there is the member's choice. */
+  defaultModel: z.string().min(1).optional(),
 }).catchall(JsonValueSchema);
 
 const ModelDeliveryCredentialRecordSchema = z.object({
@@ -5062,6 +5064,20 @@ async function removeWorkspaceModels(): Promise<string[]> {
   }
 
   const left: string[] = [];
+  // Like the other tools' home configs, Grok's own ~/.grok/config.toml keeps its models.
+  const grokHome = path.join(toolHome('grok'), 'config.toml');
+  let grok = manifest.deliveredModels?.grok;
+
+  for (const [file, record] of Object.entries(grok?.files ?? {})) {
+    if (record.agent !== 'grok' || file === grokHome) continue;
+
+    try {
+      grok = await reconcileGrokModels([], true, grok, file);
+    } catch (e) {
+      left.push(file);
+      log.warn(`Could not remove teamai's models from ${file}: ${messageOf(e)}`);
+    }
+  }
 
   for (const [workspacePath, scopeManifest] of Object.entries(manifest.workspaceModels ?? {})) {
     // oxlint-disable-next-line teamai/tool-facts -- the keys of a workspace's buddy models record (BuddyAgent)
@@ -5435,7 +5451,7 @@ async function applyModelConfig(
       ? path.join(workspacePath, '.grok', 'config.toml')
       : path.join(toolHome('grok'), 'config.toml');
 
-    await reconcileGrokModels(models, fullSnapshot, manifest.deliveredModels?.grok, file, saveDelivered('grok'));
+    await reconcileGrokModels(models, fullSnapshot, manifest.deliveredModels?.grok, file, saveDelivered('grok'), workspacePath !== undefined);
 
     return;
   }
@@ -9299,7 +9315,7 @@ export async function scanDeliveredModels(
     let entries: Map<string, ModelFileEntry>;
 
     try {
-      entries = agent === 'openclaw' ? openclawFileEntries(file, raw) : agent === 'hermes' ? hermesFileEntries(file, raw) : agent === 'grok' ? grokFileEntries(raw) : dshFileEntries(file, raw);
+      entries = agent === 'openclaw' ? openclawFileEntries(file, raw) : agent === 'hermes' ? hermesFileEntries(file, raw) : agent === 'grok' ? grokFileEntries(file, raw) : dshFileEntries(file, raw);
     } catch {
       continue;
     }
@@ -9352,45 +9368,140 @@ function hermesFileEntries(file: string, raw: string): Map<string, ModelFileEntr
   return entries;
 }
 
-function grokFileEntries(raw: string): Map<string, ModelFileEntry> {
+function grokFileEntries(file: string, raw: string): Map<string, ModelFileEntry> {
   const entries = new Map<string, ModelFileEntry>();
 
-  for (const [id, value] of grokModelsIn(raw)) entries.set(id, { name: value.name, value });
+  for (const [id, value] of readGrok(file, raw).models) {
+    if (value === null) continue;
+    const name = z.string().safeParse(value.name);
+
+    entries.set(id, name.success ? { name: name.data, value } : { value });
+  }
 
   return entries;
 }
 
-async function reconcileGrokModels(
+function readGrok(file: string, raw: string | null): GrokConfig {
+  try {
+    return readGrokConfig(raw);
+  } catch (error) {
+    throw failModelFile(file, `it does not parse as TOML (${messageOf(error)})`);
+  }
+}
+
+interface GrokPlan {
+  next: string;
+  entries: EntryRecord;
+  defaultModel?: string;
+}
+
+/**
+ * Grok's model tables after this delivery, as planHermes plans Hermes': a table teamai wrote (its hash matches the
+ * record) is kept, replaced or removed; one it did not write is never touched, and a delivered id that collides with
+ * one is refused unless it already holds the same values. The edit is parsed back before anything is written.
+ */
+function planGrok(file: string, raw: string | null, models: readonly DeliveredModel[], fullSnapshot: boolean, prior: FileRecord | undefined): GrokPlan {
+  const config = readGrok(file, raw);
+  const previous = prior?.entries ?? {};
+  const desired = new Map<string, GrokModel>(models.map((model) => [model.model_id, grokModelOf(model)]));
+  const entries: EntryRecord = {};
+  const removed: string[] = [];
+  let next = raw ?? '';
+
+  for (const model of models) {
+    if (!isGrokModelKey(model.model_id)) {
+      throw new Error(`apply_model_config: grok model id ${JSON.stringify(model.model_id)} cannot be a TOML key`);
+    }
+  }
+
+  for (const [id, value] of config.models) {
+    const managed = value !== null && previous[id] !== undefined && modelHash(value) === previous[id].hash;
+    const wanted = desired.get(id);
+
+    if (wanted !== undefined) {
+      if (!managed && !isDeepStrictEqual(value, wanted)) {
+        throw new Error(`apply_model_config: ${file} already has a model "${id}" teamai did not write; teamai does not overwrite it`);
+      }
+
+      continue;
+    }
+
+    if (!managed) continue;
+
+    if (models.length === 0 || fullSnapshot) {
+      next = spliceGrokModel(next, id, null);
+      removed.push(id);
+    } else {
+      entries[id] = previous[id];
+    }
+  }
+
+  for (const model of models) {
+    const value = grokModelOf(model);
+
+    if (!isDeepStrictEqual(config.models.get(model.model_id), value)) next = spliceGrokModel(next, model.model_id, value);
+    entries[model.model_id] = { provider: model.provider, name: model.name, hash: modelHash(value) };
+  }
+
+  // A default teamai set follows what it delivers; one the member chose stays.
+  const current = config.defaultModel;
+  const ours = current === undefined || current === prior?.defaultModel;
+  let defaultModel: string | undefined;
+
+  if (ours) {
+    defaultModel = current !== undefined && entries[current] !== undefined ? current : models[0]?.model_id;
+
+    if (defaultModel !== current) next = setGrokDefault(next, defaultModel ?? null);
+  }
+
+  if (next !== (raw ?? '')) {
+    let written: GrokConfig;
+
+    try {
+      written = readGrokConfig(next);
+    } catch (error) {
+      throw failModelFile(file, `teamai's edit would not parse as TOML (${messageOf(error)})`);
+    }
+
+    const intact = [...config.models].every(([id, value]) => desired.has(id) || removed.includes(id) || isDeepStrictEqual(written.models.get(id), value))
+      && [...desired].every(([id, value]) => isDeepStrictEqual(written.models.get(id), value))
+      && removed.every((id) => !written.models.has(id))
+      && (!ours || written.defaultModel === defaultModel);
+
+    if (!intact) throw failModelFile(file, 'teamai could not edit its model tables there without changing others');
+  }
+
+  return defaultModel === undefined ? { next, entries } : { next, entries, defaultModel };
+}
+
+/**
+ * Reconcile the models teamai delivers into one Grok config.toml (`~/.grok` or a workspace's `.grok`). A workspace
+ * file is kept out of git before a key goes in, the write is private, and a failed `commit` restores the file.
+ */
+export async function reconcileGrokModels(
   models: readonly DeliveredModel[],
   fullSnapshot: boolean,
   previous: ModelDeliveryRecord | undefined,
   file: string,
   commit?: ModelDeliveryCommit,
+  workspace = false,
 ): Promise<ModelDeliveryRecord> {
   checkModels(models);
-  const previousEntries = previous?.files[file]?.entries ?? {};
-  const previousIds = Object.keys(previousEntries);
 
-  await writeGrokModels(file, models, previousIds, fullSnapshot);
+  if (models.length === 0 && !fullSnapshot) return previous ?? { version: 1, files: {} };
+
+  const prior = previous?.files[file];
   const raw = await readFileSafe(file);
-  const written = grokModelsIn(raw ?? '');
-  const entries: ModelDeliveryRecord['files'][string]['entries'] = {};
-
-  for (const model of models) {
-    const value = written.get(model.model_id);
-
-    if (!value) throw new Error(`apply_model_config: grok did not keep model "${model.model_id}" in ${file}`);
-    entries[model.model_id] = { provider: model.provider, name: model.name, hash: modelHash(value) };
-  }
-
+  const plan = planGrok(file, raw, models, fullSnapshot, prior);
   const files = { ...previous?.files };
 
-  if (Object.keys(entries).length === 0) delete files[file];
+  if (Object.keys(plan.entries).length === 0) delete files[file];
   else {
     files[file] = {
       agent: 'grok',
-      provider: models[0]?.provider ?? previous?.files[file]?.provider ?? 'grok',
-      entries,
+      provider: models[0]?.provider ?? prior?.provider ?? 'grok',
+      entries: plan.entries,
+      ...plan.defaultModel !== undefined && { defaultModel: plan.defaultModel },
     };
   }
 
@@ -9398,7 +9509,10 @@ async function reconcileGrokModels(
     ? { version: 1, files, credentials: previous.credentials }
     : { version: 1, files };
 
-  await commit?.(record);
+  if (workspace && Object.keys(plan.entries).length > 0) await keepModelKeyOutOfGit(file);
+  const writes = plan.next === (raw ?? '') ? [] : [await planWrite(file, plan.next, true)];
+
+  await commitWrites(writes, record, commit);
 
   return record;
 }

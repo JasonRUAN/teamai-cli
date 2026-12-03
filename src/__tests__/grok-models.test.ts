@@ -1,13 +1,13 @@
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { grokBackend, grokModelsIn, writeGrokModels } from '../grok-models.js';
+import { describe, expect, it } from 'vitest';
+import { grokBackend, grokModelOf, readGrokConfig, setGrokDefault, spliceGrokModel } from '../grok-models.js';
 
-const dirs: string[] = [];
-
-afterEach(async () => {
-  await Promise.all(dirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
+const team = grokModelOf({
+  provider: 'openai',
+  model_id: 'team/default',
+  name: 'Team',
+  base_url: 'https://example.test/v1',
+  api_key: 'secret',
+  max_tokens: 1024,
 });
 
 describe('grok model delivery', () => {
@@ -17,35 +17,61 @@ describe('grok model delivery', () => {
     expect(grokBackend('openai')).toBe('chat_completions');
   });
 
-  it('writes a model table into config.toml and reads the same fields back', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'grok-models-'));
-    dirs.push(dir);
-    const file = path.join(dir, 'config.toml');
-    await fs.writeFile(file, '# kept\n[session]\nauto_compact = true\n');
-
-    await writeGrokModels(file, [{
-      provider: 'openai',
-      model_id: 'team/default',
-      name: 'Team',
-      base_url: 'https://example.test/v1',
-      api_key: 'secret',
-      max_tokens: 1024,
-    }], [], false);
-
-    const written = await fs.readFile(file, 'utf8');
+  it('writes a model table into config.toml and reads the same fields back', () => {
+    const written = setGrokDefault(spliceGrokModel('# kept\n[session]\nauto_compact = true\n', 'team/default', team), 'team/default');
 
     expect(written).toContain('# kept');
     expect(written).toContain('[session]');
-    expect(written).toContain('default = "team/default"');
-    const models = grokModelsIn(written);
-
-    expect(models.get('team/default')).toEqual({
-      model: 'team/default',
-      base_url: 'https://example.test/v1',
-      name: 'Team',
-      api_backend: 'chat_completions',
-      api_key: 'secret',
-      max_completion_tokens: 1024,
+    expect(spliceGrokModel(written, 'team/default', team)).toBe(written);
+    expect(readGrokConfig(written)).toEqual({
+      defaultModel: 'team/default',
+      models: new Map([['team/default', {
+        model: 'team/default',
+        base_url: 'https://example.test/v1',
+        name: 'Team',
+        api_backend: 'chat_completions',
+        api_key: 'secret',
+        max_completion_tokens: 1024,
+      }]]),
     });
+  });
+
+  it.each([
+    ['a header with a trailing comment', '[model."team/default"] # mine\nmodel = "old"\n'],
+    ['a single-quoted key', "[ model . 'team/default' ]\nmodel = \"old\"\n"],
+  ])('replaces and removes a table written with %s', (_name, table) => {
+    const source = `${table}\n[session]\nauto_compact = true\n`;
+    const replaced = spliceGrokModel(source, 'team/default', team);
+
+    expect(readGrokConfig(replaced).models.get('team/default')).toMatchObject({ model: 'team/default' });
+    expect(replaced.match(/team\/default"?'?\s*\]/g)).toHaveLength(1);
+    expect(readGrokConfig(spliceGrokModel(replaced, 'team/default', null)).models.size).toBe(0);
+    expect(spliceGrokModel(replaced, 'team/default', null)).toContain('[session]\nauto_compact = true');
+  });
+
+  it('leaves a header-like line inside a multiline value alone', () => {
+    const source = 'note = """\n[model."team/default"]\nmodel = "inside"\n"""\n';
+    const written = spliceGrokModel(source, 'team/default', team);
+
+    expect(written.startsWith(source)).toBe(true);
+    expect(readGrokConfig(written).models.get('team/default')).toMatchObject({ model: 'team/default' });
+    expect(spliceGrokModel(written, 'team/default', null).trimEnd()).toBe(source.trimEnd());
+  });
+
+  it('sets, replaces and removes [models] default without touching its other keys', () => {
+    const added = setGrokDefault('[session]\nauto_compact = true\n', 'a');
+
+    expect(readGrokConfig(added).defaultModel).toBe('a');
+    const shared = setGrokDefault('[models]\nfallback = "x"\n', 'a');
+
+    expect(readGrokConfig(shared).defaultModel).toBe('a');
+    const replaced = setGrokDefault(shared, 'b');
+
+    expect(readGrokConfig(replaced).defaultModel).toBe('b');
+    const cleared = setGrokDefault(replaced, null);
+
+    expect(readGrokConfig(cleared).defaultModel).toBeUndefined();
+    expect(cleared).toContain('fallback = "x"');
+    expect(setGrokDefault(added, null)).not.toContain('[models]');
   });
 });

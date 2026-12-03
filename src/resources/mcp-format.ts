@@ -584,9 +584,11 @@ export function renderGrokBlock(def: McpServerDef): string {
   const q = (s: string): string => JSON.stringify(s);
   const lines = [`[mcp_servers.${def.name}]`];
   const seconds = def.timeout === undefined ? undefined : Math.ceil(def.timeout / 1000);
+  // Keys after a `[mcp_servers.<name>.headers]` or `.env` header would land in that sub-table.
+  const timeouts = seconds === undefined ? [] : [`startup_timeout_sec = ${seconds}`, `tool_timeout_sec = ${seconds}`];
 
   if (def.transport === 'http' || def.transport === 'sse') {
-    lines.push(`url = ${q(def.url ?? '')}`);
+    lines.push(`url = ${q(def.url ?? '')}`, ...timeouts);
     const headers = def.headers ?? {};
 
     if (Object.keys(headers).length > 0) {
@@ -597,7 +599,7 @@ export function renderGrokBlock(def: McpServerDef): string {
     }
   } else {
     lines.push(`command = ${q(def.command ?? '')}`);
-    lines.push(`args = [${(def.args ?? []).map(q).join(', ')}]`);
+    lines.push(`args = [${(def.args ?? []).map(q).join(', ')}]`, ...timeouts);
     const env = def.env ?? {};
 
     if (Object.keys(env).length > 0) {
@@ -606,11 +608,6 @@ export function renderGrokBlock(def: McpServerDef): string {
 
       for (const [key, value] of Object.entries(env)) lines.push(`${q(key)} = ${q(value)}`);
     }
-  }
-
-  if (seconds !== undefined) {
-    lines.push(`startup_timeout_sec = ${seconds}`);
-    lines.push(`tool_timeout_sec = ${seconds}`);
   }
 
   return lines.join('\n') + '\n';

@@ -28,7 +28,7 @@ import { projectsRootDir } from './utils/partition.js';
 import { z } from 'zod';
 import YAML from 'yaml';
 import { parse as parseToml } from 'smol-toml';
-import { withoutTomlBom } from './utils/toml.js';
+import { maskValueHeaders, spliceTomlTable, tomlHeaderPattern, tomlKeyPattern, tomlTableIn, withoutTomlBom } from './utils/toml.js';
 import {
   supportsTransport,
   supportsEnvExpansion,
@@ -1219,94 +1219,13 @@ async function removeCreatedMcpFile(file: string): Promise<void> {
 // ─── Codex TOML target I/O ───────────────────────────────────
 
 /**
- * The part of a matched block teamai owns: from its header through its last line
- * that is neither blank nor a comment. A comment after that last key line sits
- * between the block and the next table but was not written by `renderCodexBlock`,
- * so it belongs to the member and splicing must leave it in place. A comment
- * between the block's own keys stays inside this extent and goes with the block.
- */
-function ownedCodexBlock(text: string): string {
-  let end = 0;
-  let offset = 0;
-
-  for (const line of text.split('\n')) {
-    offset += line.length + 1;
-    const trimmed = line.trim();
-
-    if (trimmed === '' || trimmed.startsWith('#')) continue;
-    end = Math.min(offset, text.length);
-  }
-
-  return text.slice(0, end);
-}
-
-/**
  * Replace or delete a `[mcp_servers.<name>]` block by text surgery, leaving the
  * rest of config.toml byte-identical (comments included). A written block
  * always ends in a blank line, appended or replaced, so splicing the same
  * block again changes nothing.
  */
 export function spliceCodexBlock(source: string, name: string, block: string | null): string {
-  const bom = source.startsWith('\uFEFF') ? '\uFEFF' : '';
-  source = withoutTomlBom(source);
-  const re = codexBlockRe(name);
-  const match = maskValueHeaders(source).match(re);
-  const padded = block === null ? null : block.endsWith('\n') ? block + '\n' : block + '\n\n';
-
-  if (match && match.index !== undefined) {
-    const owned = ownedCodexBlock(source.slice(match.index, match.index + match[0].length));
-    const before = source.slice(0, match.index);
-    const after = source.slice(match.index + owned.length).replace(/^(?:\r?\n)+/, '');
-
-    if (padded === null) return bom + before + after;
-
-    return bom + before + padded + after;
-  }
-
-  if (padded === null) return bom + source;
-  const sep = source.length === 0 || source.endsWith('\n\n') ? '' : source.endsWith('\n') ? '\n' : '\n\n';
-
-  return bom + source + sep + padded;
-}
-
-/** Mask header-like lines inside multiline values, preserving source offsets. */
-function maskValueHeaders(source: string): string {
-  return source.replace(/^[ \t]*\[/gm, (header, offset: number) => {
-    try {
-      // A real table follows a complete TOML prefix; a line inside a multiline value does not.
-      parseToml(source.slice(0, offset));
-
-      return header;
-    } catch {
-      return header.slice(0, -1) + ' ';
-    }
-  });
-}
-
-/**
- * Matches one `[mcp_servers.<name>]` block, from its header to the next table
- * header that is not one of its own sub-tables (e.g. [mcp_servers.<name>.env]),
- * or to end-of-input. End-of-input must be spelled `(?![\s\S])`: JS has no `\z`,
- * and under the `m` flag `$` only means end-of-line, which would truncate the
- * match early.
- */
-function codexBlockRe(name: string): RegExp {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const header = codexHeaderStart(String.raw`(?:${escaped}|"${escaped}"|'${escaped}')`);
-
-  return new RegExp(
-    String.raw`^[ \t]*\[${header}\]\s*(?:#.*)?$[\s\S]*?(?=^[ \t]*\[(?!${header}[.\]])|(?![\s\S]))`,
-    'm',
-  );
-}
-
-/**
- * What follows the `[` of a `[mcp_servers.<name>]` header as TOML allows it to
- * be written: with spaces inside the brackets or either key quoted. A comment
- * may follow the closing bracket.
- */
-function codexHeaderStart(name: string): string {
-  return String.raw`\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*${name}\s*`;
+  return spliceTomlTable(source, ['mcp_servers', name], block);
 }
 
 /**
@@ -1316,19 +1235,14 @@ function codexHeaderStart(name: string): string {
  * table.
  */
 export function codexBlockIn(source: string, name: string): string | null {
-  source = withoutTomlBom(source);
-  const match = maskValueHeaders(source).match(codexBlockRe(name));
-
-  return match === null || match.index === undefined
-    ? null
-    : ownedCodexBlock(source.slice(match.index, match.index + match[0].length)).trimEnd() + '\n';
+  return tomlTableIn(source, ['mcp_servers', name]);
 }
 
 /** Extract the names of all `[mcp_servers.X]` tables present in a config.toml. */
 export function codexServerNames(source: string): string[] {
   source = maskValueHeaders(withoutTomlBom(source));
   const names = new Set<string>();
-  const header = codexHeaderStart(String.raw`(?:([A-Za-z0-9_-]+)|"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)')`);
+  const header = tomlHeaderPattern([tomlKeyPattern('mcp_servers'), String.raw`(?:([A-Za-z0-9_-]+)|"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)')`]);
 
   for (const m of source.matchAll(new RegExp(String.raw`^[ \t]*\[${header}\]\s*(?:#.*)?$`, 'gm'))) names.add(m[1] ?? m[2] ?? m[3]);
 
@@ -2350,8 +2264,8 @@ export async function recordedMcpFileEvidence(targets: McpTarget[], owned?: McpO
   for (const target of targets) {
     const placed = await mcpEntriesByPlacement(target);
 
-    const other = unownedServer(owned(target), placed?.keyed.keys() ?? [])
-      ?? unownedServer(owned(target, { bare: true }), placed?.bare.keys() ?? []);
+    const other = [...placed?.keyed.keys() ?? []].find((name) => !owned(target).includes(name))
+      ?? [...placed?.bare.keys() ?? []].find((name) => !owned(target, { bare: true }).includes(name));
 
     if (other !== undefined) {
       return `teamai may have written a resolved value to it for ${targets.map((t) => t.tool).join(', ')} under an earlier toolPaths mapping, `
@@ -2384,47 +2298,24 @@ async function mcpEntriesByPlacement(target: McpTarget): Promise<{ keyed: Map<st
 
 /**
  * For a target of a file other tools map today, the servers their records own under its key, or, with
- * `bare`, at a Copilot project file's top level, where only Copilot writes. Null when none of those
- * tools has a record: the file was never noted, so a server there may still be an earlier write.
+ * `bare`, at a Copilot project file's top level, where only Copilot writes.
  */
-export type McpOwnedFor = (target: McpTarget, options?: { bare?: boolean }) => readonly string[] | null;
-
-/**
- * A server in `present` that the mappers' records do not account for. An empty record list owns
- * nothing, so what remains is the member's. Null records (no tool noted the file) leave every server open.
- */
-function unownedServer(owned: readonly string[] | null, present: Iterable<string>): string | undefined {
-  const names = [...present];
-
-  if (owned === null) return names[0];
-
-  if (owned.length === 0) return undefined;
-
-  return names.find((name) => !owned.includes(name));
-}
+export type McpOwnedFor = (target: McpTarget, options?: { bare?: boolean }) => readonly string[];
 
 /**
  * `McpOwnedFor` from `mappedBy`, the tools a file's mapping reaches today: only the records of those that
  * keep their servers under the judged target's key count (#882). Undefined when no tool maps it today.
- * Null from the function when none of them has a record for that key.
  */
 export function ownedByMappers(mappedBy: readonly string[], manifest: ManagedMcpManifest | undefined): McpOwnedFor | undefined {
   if (mappedBy.length === 0) return undefined;
 
-  return (target, options = {}) => {
-    const recorded = mappedBy.flatMap((tool) => {
+  return (target, options = {}) => mappedBy
+    .filter((tool) => {
       const format = mcpFormatOf(tool);
 
-      if (format === null || (options.bare ? format !== 'copilot' : !sameServerKey(format, target.format))) return [];
-      const list = manifest?.[managedMcpManifestKey(tool, true)];
-
-      return list === undefined ? [] : [list];
-    });
-
-    if (recorded.length === 0) return null;
-
-    return recorded.flat().map((record) => record.name);
-  };
+      return format !== null && (options.bare ? format === 'copilot' : sameServerKey(format, target.format));
+    })
+    .flatMap((tool) => manifest?.[managedMcpManifestKey(tool, true)] ?? []).map((record) => record.name);
 }
 
 /**
@@ -2472,7 +2363,7 @@ async function observeMcpConfigs(
     const holding = !stillTracked && await recordedMcpFileEvidence(group, owned) !== null;
 
     for (const target of group) {
-      const observation: McpFileObservation = { file, tool: target.tool, state, holding, owned: owned?.(target) ?? [] };
+      const observation: McpFileObservation = { file, tool: target.tool, state, holding, owned: owned ? [...owned(target)] : [] };
 
       if (tracked) observation.tracked = stillTracked;
 
@@ -3250,7 +3141,7 @@ async function protectProjectMcpConfigs(
     const holding = await earlierMappedMcpFileEvidence(target, teamDefs, vars, ctx, owned) !== null;
 
     if (holding) found.push(target.file);
-    const observation: McpFileObservation = { file: target.file, tool: target.tool, state, holding, owned: owned?.(target) ?? [] };
+    const observation: McpFileObservation = { file: target.file, tool: target.tool, state, holding, owned: owned ? [...owned(target)] : [] };
 
     if (owned) observation.remapped = true;
     observations.push(observation);
