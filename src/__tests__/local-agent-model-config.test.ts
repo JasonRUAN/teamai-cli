@@ -954,6 +954,17 @@ describe('local-agent: apply_model_config', () => {
 });
 
 describe('local-agent: native candidate delivery', () => {
+  // A report for OpenClaw asks the `openclaw` on PATH for its default workspace, once per report.
+  // These cases report several times; a real CLI on the machine spends that budget and the test times out.
+  beforeEach(async () => {
+    const exec = await import('@teamai/shared/exec');
+    const probeBinary = exec.probeBinary;
+
+    vi.spyOn(exec, 'probeBinary').mockImplementation((binary, args, executor) => (
+      binary === 'openclaw' ? Promise.resolve('') : probeBinary(binary, args, executor)
+    ));
+  });
+
   it.each(['openclaw', 'hermes'] as const)('accumulates and reports %s candidates without changing the current model', async (tool) => {
     const file = path.join(home, `.${tool}`, tool === 'openclaw' ? 'openclaw.json' : 'config.yaml');
     const current = 'personal/current';
